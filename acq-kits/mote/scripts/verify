@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+#
+# verify — host-side validation for the mote acq mixin kit.
+#
+# Offline by default: checks the spec. With RUN_ACQ=1 it also creates a sandbox
+# through acq and checks mote inside it. Add RUN_MODEL=1 to send one prompt to
+# the configured provider (needs its key in acq).
+#
+# Without RUN_ACQ=1 the live checks are reported UNVERIFIED and the exit code
+# is 3: 0 means every check that ran passed, 1 that one failed, 3 that a check
+# could not run. The verdict helpers come from agentic-coding-patterns at a
+# pinned commit (scripts/get-patterns in this repository).
+#
+# Usage:
+#   acq-kits/mote/scripts/verify
+#   RUN_ACQ=1 acq-kits/mote/scripts/verify
+#   RUN_ACQ=1 RUN_MODEL=1 KEEP=1 acq-kits/mote/scripts/verify
+
+set -uo pipefail
+
+KIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$KIT_DIR/../.." && pwd)"
+PATTERNS_DIR="${PATTERNS_DIR:-$REPO_ROOT/vendor/patterns}"
+KEEP="${KEEP:-0}"
+READY_TIMEOUT="${READY_TIMEOUT:-90}"
+
+if [ ! -f "$PATTERNS_DIR/verify-report.sh" ]; then
+  echo "verify: the shared helpers are missing; run $REPO_ROOT/scripts/get-patterns first" >&2
+  exit 3
+fi
+. "$PATTERNS_DIR/verify-report.sh"
+verify_reset
+
+# A name nobody else is using. A sandbox is only ever removed by the run that made it.
+SBX_NAME="mote-verify-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mote-verify.XXXXXX")"
+created=0
+
+cleanup() {
+  if [ "$KEEP" = "1" ]; then
+    printf '\nKEEP=1 set; leaving sandbox %s and %s in place.\n' "$SBX_NAME" "$WORK" >&2
+    return
+  fi
+  [ "$created" = "1" ] && acq rm "$SBX_NAME" >/dev/null 2>&1
+  rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+# A bare `sh -c`, with no PATH changes: mote must be on the default PATH. The
+# exit status is the command's, so a check can tell a failed command from one
+# that printed the right words.
+in_sbx() { acq exec "$SBX_NAME" -- sh -c "$1" </dev/null 2>>"$WORK/exec.err"; }
+
+info "1. Kit spec"
+if ! python3 -c 'import jsonschema, yaml' >/dev/null 2>&1; then
+  unver "spec check needs python3 with jsonschema and pyyaml"
+elif out="$("$REPO_ROOT/scripts/validate" 2>&1)"; then
+  ok "the spec validates against the pinned schema"
+else
+  bad "the spec does not validate"
+  printf '%s\n' "$out" >&2
+fi
+
+info "2. Live sandbox"
+if ! command -v acq >/dev/null 2>&1; then
+  unver "live checks not run (acq not on PATH)"
+  verify_verdict "Summary"
+  exit $?
+fi
+if [ "${RUN_ACQ:-0}" != "1" ]; then
+  unver "live checks not run (set RUN_ACQ=1)"
+  verify_verdict "Summary"
+  exit $?
+fi
+
+# Belt and braces with the random name: never create over, or later remove, a
+# sandbox that was already there.
+if acq exec "$SBX_NAME" -- true </dev/null >/dev/null 2>&1; then
+  bad "a sandbox named $SBX_NAME already exists; it was left alone"
+  verify_verdict "Summary"
+  exit $?
+fi
+if acq create --name "$SBX_NAME" opencode "$WORK" --kit "$KIT_DIR" >"$WORK/create.log" 2>&1; then
+  created=1
+  ok "sandbox created"
+else
+  bad "acq create failed; nothing was removed"
+  cat "$WORK/create.log" >&2
+  verify_verdict "Summary"
+  exit $?
+fi
+
+# Wait for both the checkout and acq's provider input. mote must not make its
+# home before the input is there, or the home keeps mote's own defaults.
+waited=0
+until in_sbx 'test -f "$HOME/.local/share/mote/src/mote/cli.py" && test -d "$ACQ_PROVIDER_INPUT_ROOT/models/providers"' \
+  || [ "$waited" -ge "$READY_TIMEOUT" ]; do
+  sleep 2
+  waited=$((waited + 2))
+done
+if in_sbx 'test -f "$HOME/.local/share/mote/src/mote/cli.py"'; then
+  ok "the pinned checkout is in place"
+else
+  bad "no checkout after ${READY_TIMEOUT}s"
+  in_sbx 'cat "$HOME/.local/state/mote-kit/install.log"' >&2
+fi
+if in_sbx 'test -d "$ACQ_PROVIDER_INPUT_ROOT/models/providers"'; then
+  ok "acq's provider input is mounted"
+else
+  bad "acq's provider input is not mounted after ${READY_TIMEOUT}s"
+fi
+
+# One disposable home, with its owner set, for every check below. The values go
+# into a file in the sandbox, so later commands read them from there.
+in_sbx 'mkdir -p "$HOME/.cache" && d="$(mktemp -d "$HOME/.cache/mote-verify.XXXXXX")" && printf "export MOTE_HOME=%s/home MOTE_OWNER=%s\n" "$d" "\"Verify (mote kit)\"" > "$HOME/.cache/mote-verify.env"' \
+  || bad "could not make a disposable home"
+with_home() { in_sbx ". \"\$HOME/.cache/mote-verify.env\" && $1"; }
+
+help="$(with_home 'mote --help')"; status=$?
+if [ "$status" -eq 0 ] && [[ "$help" == *"mote serve"* ]]; then
+  ok "mote runs from the default PATH"
+else
+  bad "mote --help exited $status"
+fi
+
+# The first run made the home. Its config must name exactly what acq selected,
+# read from the same files the launcher reads.
+if want="$(in_sbx 'python3 -I - "$ACQ_PROVIDER_INPUT_ROOT/models/providers" <<"PY"
+import json, pathlib, sys
+[p] = [p for p in pathlib.Path(sys.argv[1]).iterdir() if p.is_dir()]
+f, c = (json.loads((p / n).read_text()) for n in ("facts.json", "snapshot.json"))
+ids = [m["id"] for m in c["models"]]
+print(json.dumps({"base_url": f["baseUrl"], "key": f["keyEnv"], "model": c.get("recommendations", {}).get("primary", ids[0]), "ids": sorted(ids)}))
+PY')" && got="$(with_home 'cat "$MOTE_HOME/config.json"')"; then
+  if python3 -c '
+import json, sys
+want, got = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+same = (got["provider"] == "openai" and got["base_url"] == want["base_url"] and got["key"] == want["key"]
+        and got["model"] == want["model"] and sorted([got["model"], *got["models"]]) == want["ids"])
+sys.exit(not same)' "$want" "$got" 2>/dev/null; then
+    ok "config.json has acq's endpoint, key name and model"
+  else
+    bad "config.json does not match acq's provider input"
+    printf 'acq: %s\nmote: %s\n' "$want" "$got" >&2
+  fi
+else
+  bad "could not read acq's provider input or mote's config"
+fi
+
+if [ "${RUN_MODEL:-0}" = "1" ]; then
+  # A value only the file holds, so the answer can come from nowhere but the tool.
+  value="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  answer="$(with_home "cd \"\$(dirname \"\$MOTE_HOME\")\" && printf %s $value > value.txt && mote 'Read the file value.txt with a tool and reply with its contents only.'")"
+  status=$?
+  # The session file records every tool call and its result.
+  trace="$(with_home 'cat "$(ls -t "$MOTE_HOME"/sessions/*-*.jsonl | head -1)"')"
+  if [ "$status" -ne 0 ]; then
+    bad "mote exited $status"
+  elif ! printf '%s' "$trace" | python3 -c '
+import json, sys
+value = sys.argv[1]
+lines = [json.loads(l) for l in sys.stdin.read().splitlines()[1:] if l.strip()]
+blocks = [b for l in lines if isinstance(l.get("content"), list) for b in l["content"] if isinstance(b, dict)]
+called = {b["id"] for b in blocks if b.get("type") == "tool_use"}
+sys.exit(not any(b.get("type") == "tool_result" and b.get("tool_use_id") in called and not b.get("is_error")
+                 and value in json.dumps(b.get("content")) for b in blocks))' "$value"; then
+    bad "no tool result in the session holds the file's value"
+  elif [[ "$answer" != *"$value"* ]]; then
+    bad "the reply does not hold the file's value"
+  else
+    ok "the model called a tool, the tool read the file, and the reply has its value"
+  fi
+else
+  unver "no prompt sent to the provider (set RUN_MODEL=1)"
+fi
+
+verify_verdict "Summary"

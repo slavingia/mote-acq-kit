@@ -1,0 +1,9 @@
+# The files this repository takes from GSA-TTS/agentic-coding-patterns, at one commit.
+# scripts/get-patterns fetches each and checks its SHA-256. To move the pin, change the
+# commit and run scripts/get-patterns --update, then review what changed.
+commit 267ed2899a91bbb2735f6f9b8c50a1f4dc96951e
+3855d2d3df1e5d57ddfd4f131bca850d4aa0de7683ca276f75c94767eeaf2a4c  integrations/isolation/acq-kits/verify-report.sh
+7eacb922346ce7f053f30ad1022371d2d4e5dc6cb283ce6c40c242c23bc06ea8  integrations/isolation/acq-kits/validate-kits.py
+2adcd597ca106eced56e391461dbaf588ac58e9bc533a2044028ffb50e7a6bcc  schemas/kit-hybrid-v1.schema.json
+1200dd35a0bc50f7a281e18cbf69a4507cb4407d101c48ff726ed6565cd51e80  integrations/isolation/acq-kits/usai-provider/provider-input/facts.json
+e67ed3c508f0c05e9b11cc930c9d6fed6a1116a8df678b3a6dd79608857174d9  integrations/isolation/acq-kits/usai-provider/files/home/usai-config/model-catalog-snapshot.json

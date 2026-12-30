@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# validate — check every kit in acq-kits/ with the pinned validate-kits.py and schema.
+#
+# validate-kits.py expects the layout of agentic-coding-patterns, so this lays the
+# kits out that way in a scratch folder, with a registry that lists them, and runs it
+# with --strict. Run scripts/get-patterns first.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+V="$ROOT/vendor/patterns"
+for f in validate-kits.py kit-hybrid-v1.schema.json; do
+  [ -f "$V/$f" ] || { echo "validate: $V/$f is missing; run scripts/get-patterns" >&2; exit 3; }
+done
+tree="$(mktemp -d "${TMPDIR:-/tmp}/kit-validate.XXXXXX")"
+trap 'rm -rf "$tree"' EXIT
+mkdir -p "$tree/schemas" "$tree/integrations/isolation/acq-kits"
+cp "$V/kit-hybrid-v1.schema.json" "$tree/schemas/"
+{
+  echo 'schemaVersion: "acq-kits-registry/v1"'
+  echo 'kits:'
+  for kit in "$ROOT"/acq-kits/*/; do
+    kit="${kit%/}"
+    cp -R "$kit" "$tree/integrations/isolation/acq-kits/"
+    name="$(basename "$kit")"
+    printf '  %s:\n    backends: [sbx, msb]\n    parity: see %s/README.md\n' "$name" "$name"
+  done
+} > "$tree/integrations/isolation/acq-kits/kits.yaml"
+python3 "$V/validate-kits.py" --root "$tree" --strict
